@@ -1,26 +1,102 @@
 from uuid import uuid4
-
-from app.domain import Transaction, utc_now
+from app.domain import Transaction, TransactionEvent, utc_now
 from app.services.payment_service import PaymentService
 from app.services.booking_service import BookingService
 from app.services.confirmation_service import ConfirmationService
 from app.reconciliation.engine import ReconciliationEngine
 from app.reports.report_generator import ReportGenerator
+from app.database.store import store as default_store
 
 
 class TransactionSimulator:
 
-    def __init__(self, store):
+    def __init__(self, transaction_store=None):
+        self.store = (
+            transaction_store
+            if transaction_store is not None
+            else default_store
+        )
+        self.payment_service = PaymentService(self.store)
+        self.booking_service = BookingService(self.store)
+        self.confirmation_service = ConfirmationService(self.store)
+        self.reconciliation_engine = ReconciliationEngine(self.store)
+        self.report_generator = ReportGenerator()
 
-        self.store = store
+    def record_event(
+        self,
+        transaction_id,
+        event_type,
+        service_name,
+        status,
+        message,
+    ):
+        event = TransactionEvent(
+            event_id=str(uuid4()),
+            transaction_id=transaction_id,
+            event_type=event_type,
+            service_name=service_name,
+            status=status,
+            message=message,
+            created_at=utc_now(),
+        )
 
-        self.payment_service = PaymentService(store)
-        self.booking_service = BookingService(store)
-        self.confirmation_service = ConfirmationService(store)
+        self.store.save_event(event)
+        return event
 
-        self.report_generator = ReportGenerator(
-            store,
-            ReconciliationEngine(store)
+    def generate_report(self, transaction, replayed=False):
+        transaction_id = transaction.transaction_id
+
+        payment = self.store.get_payment(transaction_id)
+        booking = self.store.get_booking(transaction_id)
+        confirmation = self.store.get_confirmation(transaction_id)
+
+        reconciliation = self.reconciliation_engine.reconcile(
+            transaction_id
+        )
+
+        self.record_event(
+            transaction_id=transaction_id,
+            event_type="RECONCILIATION_COMPLETED",
+            service_name="reconciliation",
+            status=reconciliation.get("status", "UNKNOWN"),
+            message=(
+                "Reconciliation result: "
+                f"{reconciliation.get('status', 'UNKNOWN')}"
+            ),
+        )
+
+        return self.report_generator.generate(
+            transaction=transaction,
+            payment=payment,
+            booking=booking,
+            confirmation=confirmation,
+            reconciliation=reconciliation,
+            events=self.store.get_events(transaction_id),
+            replayed=replayed,
+        )
+
+    def get_report(self, transaction_id):
+        transaction = self.store.get_transaction(transaction_id)
+
+        if transaction is None:
+            return None
+
+        payment = self.store.get_payment(transaction_id)
+        booking = self.store.get_booking(transaction_id)
+        confirmation = self.store.get_confirmation(transaction_id)
+
+        reconciliation = self.reconciliation_engine.reconcile(
+            transaction_id
+        )
+
+        return self.report_generator.generate(
+            transaction=transaction,
+            payment=payment,
+            booking=booking,
+            confirmation=confirmation,
+            reconciliation=reconciliation,
+            events=self.store.get_events(transaction_id),
+            replayed=False,
         )
 
     def execute(
@@ -29,33 +105,66 @@ class TransactionSimulator:
         amount,
         currency,
         scenario,
-        idempotency_key
+        idempotency_key,
     ):
 
-        index_key = (customer_id, idempotency_key)
+        idempotency_lookup = (customer_id, idempotency_key)
 
-        # Check whether this request was already processed
-        existing_id = self.store.idempotency_index.get(index_key)
+        # -------------------------------------------------
+        # 1. Check for a repeated request
+        # -------------------------------------------------
 
-        if existing_id:
+        existing_transaction_id = self.store.idempotency_index.get(
+            idempotency_lookup
+        )
 
-            existing = self.store.get_transaction(existing_id)
+        if existing_transaction_id:
+
+            existing_transaction = self.store.get_transaction(
+                existing_transaction_id
+            )
 
             same_request = (
-                existing.amount == amount
-                and existing.currency == currency
-                and existing.scenario == scenario
+                existing_transaction.amount == amount
+                and existing_transaction.currency == currency
+                and existing_transaction.scenario == scenario
             )
 
             if not same_request:
-                raise ValueError(
-                    "Idempotency key reused with different request data."
+                self.record_event(
+                    transaction_id=existing_transaction_id,
+                    event_type="DUPLICATE_REQUEST_DETECTED",
+                    service_name="transaction_simulator",
+                    status="REJECTED",
+                    message=(
+                        "Idempotency key was reused with "
+                        "different transaction details"
+                    ),
                 )
 
-            return self.report_generator.generate(
-                existing_id,
-                replayed=True
+                raise ValueError(
+                    "Idempotency key already used with different request data"
+                )
+
+            self.record_event(
+                transaction_id=existing_transaction_id,
+                event_type="DUPLICATE_REQUEST_DETECTED",
+                service_name="transaction_simulator",
+                status="REPLAYED",
+                message=(
+                    "Repeated request detected. "
+                    "Returning the existing transaction result."
+                ),
             )
+
+            return self.generate_report(
+                existing_transaction,
+                replayed=True,
+            )
+
+        # -------------------------------------------------
+        # 2. Create transaction
+        # -------------------------------------------------
 
         transaction = Transaction(
             transaction_id=str(uuid4()),
@@ -64,35 +173,116 @@ class TransactionSimulator:
             currency=currency,
             scenario=scenario,
             idempotency_key=idempotency_key,
-            created_at=utc_now()
+            created_at=utc_now(),
         )
 
         self.store.save_transaction(transaction)
-        self.store.idempotency_index[index_key] = transaction.transaction_id
 
-        # Process payment
-        payment = self.payment_service.process_payment(
-            transaction,
-            scenario
+        self.store.idempotency_index[idempotency_lookup] = (
+            transaction.transaction_id
         )
 
-        # Continue only when payment succeeds
+        self.record_event(
+            transaction_id=transaction.transaction_id,
+            event_type="TRANSACTION_CREATED",
+            service_name="transaction_simulator",
+            status="SUCCESS",
+            message="Transaction initialized",
+        )
+
+        # -------------------------------------------------
+        # 3. Process payment
+        # -------------------------------------------------
+
+        payment = self.payment_service.process_payment(
+            transaction,
+            scenario,
+        )
+
+        self.store.save_payment(payment)
+
+        self.record_event(
+            transaction_id=transaction.transaction_id,
+            event_type="PAYMENT_PROCESSED",
+            service_name="payment_service",
+            status=payment.status,
+            message=f"Payment service returned {payment.status}",
+        )
+
+        # -------------------------------------------------
+        # 4. Create booking if payment succeeded
+        # -------------------------------------------------
+
         if payment.status == "SUCCESS":
+
+            self.record_event(
+                transaction_id=transaction.transaction_id,
+                event_type="BOOKING_ATTEMPTED",
+                service_name="booking_service",
+                status="STARTED",
+                message="Booking service processing request",
+            )
 
             booking = self.booking_service.create_booking(
                 transaction,
-                scenario
+                scenario,
             )
 
-            # Send confirmation only after successful booking
-            if booking.status == "SUCCESS":
+            self.store.save_booking(booking)
 
-                self.confirmation_service.send_confirmation(
-                    transaction,
-                    scenario
+            if booking.status == "SUCCESS":
+                self.record_event(
+                    transaction_id=transaction.transaction_id,
+                    event_type="BOOKING_CREATED",
+                    service_name="booking_service",
+                    status="SUCCESS",
+                    message="Booking successfully created",
                 )
 
-        return self.report_generator.generate(
-            transaction.transaction_id,
-            replayed=False
-        )
+            else:
+                self.record_event(
+                    transaction_id=transaction.transaction_id,
+                    event_type="BOOKING_FAILED",
+                    service_name="booking_service",
+                    status="FAILED",
+                    message="Booking service returned FAILED",
+                )
+
+            # ---------------------------------------------
+            # 5. Send confirmation if booking succeeded
+            # ---------------------------------------------
+
+            if booking.status == "SUCCESS":
+
+                confirmation = self.confirmation_service.send_confirmation(
+                    transaction,
+                    scenario,
+                )
+
+                self.store.save_confirmation(confirmation)
+
+                if confirmation.status == "SUCCESS":
+                    event_type = "CONFIRMATION_SENT"
+                    message = "Confirmation successfully sent"
+
+                elif confirmation.status == "PENDING":
+                    event_type = "CONFIRMATION_PENDING"
+                    message = "Confirmation is pending"
+
+                else:
+                    event_type = "CONFIRMATION_FAILED"
+                    message = "Confirmation service returned FAILED"
+
+                self.record_event(
+                    transaction_id=transaction.transaction_id,
+                    event_type=event_type,
+                    service_name="confirmation_service",
+                    status=confirmation.status,
+                    message=message,
+                )
+
+        # -------------------------------------------------
+        # 6. Reconcile and return report
+        # -------------------------------------------------
+
+        return self.generate_report(transaction)

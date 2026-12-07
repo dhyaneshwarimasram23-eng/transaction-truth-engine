@@ -1,8 +1,13 @@
-from app.domain import Transaction, Payment, Booking, Confirmation
+from app.domain import (
+    Transaction,
+    Payment,
+    Booking,
+    Confirmation,
+    TransactionEvent,
+)
 
 
 class TransactionStore:
-
     def __init__(self):
         self.transactions = {}
         self.payments = {}
@@ -10,12 +15,16 @@ class TransactionStore:
         self.confirmations = {}
         self.idempotency_index = {}
 
+        # Each transaction ID maps to an ordered list of events.
+        self.events = {}
+
     def reset(self):
         self.transactions.clear()
         self.payments.clear()
         self.bookings.clear()
         self.confirmations.clear()
         self.idempotency_index.clear()
+        self.events.clear()
 
     def save_transaction(self, transaction: Transaction):
         self.transactions[transaction.transaction_id] = transaction
@@ -28,6 +37,12 @@ class TransactionStore:
 
     def save_confirmation(self, confirmation: Confirmation):
         self.confirmations[confirmation.transaction_id] = confirmation
+
+    def save_event(self, event: TransactionEvent):
+        self.events.setdefault(event.transaction_id, []).append(event)
+
+    def get_events(self, transaction_id: str):
+        return list(self.events.get(transaction_id, []))
 
     def get_transaction(self, transaction_id):
         return self.transactions.get(transaction_id)

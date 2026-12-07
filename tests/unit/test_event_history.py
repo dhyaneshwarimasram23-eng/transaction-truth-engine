@@ -1,0 +1,135 @@
+from decimal import Decimal
+
+from app.database.store import store
+from app.simulator.transaction_simulator import TransactionSimulator
+
+
+def test_successful_transaction_records_event_history():
+
+    simulator = TransactionSimulator()
+
+    report = simulator.execute(
+        customer_id="CUSTOMER001",
+        amount=Decimal("500.00"),
+        currency="INR",
+        scenario="success",
+        idempotency_key="EVENT-TEST-001",
+    )
+
+    events = report["event_history"]
+
+    event_types = [
+        event["event_type"]
+        for event in events
+    ]
+
+    assert event_types == [
+        "TRANSACTION_CREATED",
+        "PAYMENT_PROCESSED",
+        "BOOKING_ATTEMPTED",
+        "BOOKING_CREATED",
+        "CONFIRMATION_SENT",
+        "RECONCILIATION_COMPLETED",
+    ]
+
+    assert all(event["event_id"] for event in events)
+
+    assert all(
+        event["transaction_id"] == report["transaction_id"]
+        for event in events
+    )
+
+
+def test_booking_failure_is_recorded_in_event_history():
+
+    simulator = TransactionSimulator()
+
+    report = simulator.execute(
+        customer_id="CUSTOMER002",
+        amount=Decimal("750.00"),
+        currency="INR",
+        scenario="booking_failed",
+        idempotency_key="EVENT-TEST-002",
+    )
+
+    event_types = [
+        event["event_type"]
+        for event in report["event_history"]
+    ]
+
+    assert "PAYMENT_PROCESSED" in event_types
+    assert "BOOKING_ATTEMPTED" in event_types
+    assert "BOOKING_FAILED" in event_types
+    assert "RECONCILIATION_COMPLETED" in event_types
+
+    assert "BOOKING_CREATED" not in event_types
+    assert "CONFIRMATION_SENT" not in event_types
+
+    assert report["reconciliation"]["status"] == (
+        "PAYMENT_WITHOUT_BOOKING"
+    )
+
+
+def test_duplicate_request_is_recorded():
+
+    simulator = TransactionSimulator()
+
+    first_report = simulator.execute(
+        customer_id="CUSTOMER003",
+        amount=Decimal("1000.00"),
+        currency="INR",
+        scenario="success",
+        idempotency_key="EVENT-TEST-003",
+    )
+
+    second_report = simulator.execute(
+        customer_id="CUSTOMER003",
+        amount=Decimal("1000.00"),
+        currency="INR",
+        scenario="success",
+        idempotency_key="EVENT-TEST-003",
+    )
+
+    assert first_report["transaction_id"] == (
+        second_report["transaction_id"]
+    )
+
+    assert second_report["replayed"] is True
+
+    event_types = [
+        event["event_type"]
+        for event in second_report["event_history"]
+    ]
+
+    assert "DUPLICATE_REQUEST_DETECTED" in event_types
+
+    # Only one transaction should have been created.
+    assert len(store.transactions) == 1
+
+
+def test_every_event_has_required_fields():
+
+    simulator = TransactionSimulator()
+
+    report = simulator.execute(
+        customer_id="CUSTOMER004",
+        amount=Decimal("250.00"),
+        currency="INR",
+        scenario="confirmation_delayed",
+        idempotency_key="EVENT-TEST-004",
+    )
+
+    required_fields = {
+        "event_id",
+        "transaction_id",
+        "event_type",
+        "service_name",
+        "status",
+        "message",
+        "created_at",
+    }
+
+    for event in report["event_history"]:
+        assert required_fields.issubset(event.keys())
+        assert event["event_id"]
+        assert event["created_at"]

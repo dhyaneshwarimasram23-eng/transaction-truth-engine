@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-
+from uuid import uuid4
 
 @dataclass
 class Transaction:
@@ -33,6 +33,15 @@ class Confirmation:
     transaction_id: str
     status: str
 
+@dataclass
+class TransactionEvent:
+    event_id: str
+    transaction_id: str
+    event_type: str
+    service_name: str
+    status: str
+    message: str
+    created_at: datetime
 
 def utc_now():
     return datetime.now(timezone.utc)

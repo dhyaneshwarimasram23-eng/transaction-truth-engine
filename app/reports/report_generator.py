@@ -1,24 +1,15 @@
 class ReportGenerator:
 
-    def __init__(self, store, reconciliation_engine):
-        self.store = store
-        self.reconciliation_engine = reconciliation_engine
-
-    def generate(self, transaction_id, replayed=False):
-
-        transaction = self.store.get_transaction(transaction_id)
-
-        if transaction is None:
-            return None
-
-        payment = self.store.get_payment(transaction_id)
-        booking = self.store.get_booking(transaction_id)
-        confirmation = self.store.get_confirmation(transaction_id)
-
-        reconciliation = self.reconciliation_engine.reconcile(
-            transaction_id
-        )
-
+    def generate(
+        self,
+        transaction,
+        payment,
+        booking,
+        confirmation,
+        reconciliation,
+        events,
+        replayed=False,
+    ):
         return {
             "transaction_id": transaction.transaction_id,
             "customer_id": transaction.customer_id,
@@ -27,14 +18,38 @@ class ReportGenerator:
             "scenario": transaction.scenario,
             "created_at": transaction.created_at.isoformat(),
 
+            "payment_status": (
+                payment.status if payment else None
+            ),
+
+            "booking_status": (
+                booking.status if booking else None
+            ),
+
+            "confirmation_status": (
+                confirmation.status if confirmation else None
+            ),
+
             "services": {
                 "payment": payment.status if payment else None,
                 "booking": booking.status if booking else None,
-                "confirmation": (
-                    confirmation.status if confirmation else None
-                )
+                "confirmation": confirmation.status if confirmation else None,
             },
 
             "reconciliation": reconciliation,
-            "replayed": replayed
+
+            "replayed": replayed,
+
+            "event_history": [
+                {
+                    "event_id": event.event_id,
+                    "transaction_id": event.transaction_id,
+                    "event_type": event.event_type,
+                    "service_name": event.service_name,
+                    "status": event.status,
+                    "message": event.message,
+                    "created_at": event.created_at.isoformat(),
+                }
+                for event in events
+            ],
         }
