@@ -116,3 +116,60 @@ def test_idempotency_key_reuse_with_different_request():
     )
 
     assert response.status_code == 409
+
+def test_confirmation_recovery_api():
+
+    payload = {
+        "customer_id": "CUSTOMER_API_RECOVERY",
+        "amount": "1500.00",
+        "currency": "INR",
+        "scenario": "confirmation_delayed",
+        "idempotency_key": "KEY_API_RECOVERY",
+    }
+
+    create_response = client.post(
+        "/api/v1/transactions",
+        json=payload,
+    )
+
+    assert create_response.status_code == 200
+
+    initial_data = create_response.json()
+    transaction_id = initial_data["transaction_id"]
+
+    assert initial_data["confirmation_status"] == "PENDING"
+    assert (
+        initial_data["reconciliation"]["truth_status"]
+        == "CONFIRMATION_PENDING"
+    )
+
+    recovery_response = client.post(
+        f"/api/v1/transactions/{transaction_id}/recover-confirmation"
+    )
+
+    assert recovery_response.status_code == 200
+
+    recovered_data = recovery_response.json()
+
+    assert recovered_data["confirmation_status"] == "SUCCESS"
+    assert (
+        recovered_data["reconciliation"]["truth_status"]
+        == "COMPLETED"
+    )
+
+    event_types = [
+        event["event_type"]
+        for event in recovered_data["event_history"]
+    ]
+
+    assert "CONFIRMATION_RECOVERED" in event_types
+
+
+def test_confirmation_recovery_api_unknown_transaction():
+
+    response = client.post(
+        "/api/v1/transactions/UNKNOWN_TRANSACTION/recover-confirmation"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Transaction not found."

@@ -157,3 +157,24 @@ def get_transaction_events(transaction_id: str):
             for event in events
         ],
     }
+
+
+@app.post(
+    f"{settings.API_PREFIX}/transactions/{{transaction_id}}/recover-confirmation"
+)
+def recover_transaction_confirmation(transaction_id: str):
+
+    result = simulator.recover_confirmation(transaction_id)
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Transaction not found.",
+        )
+
+    logger.info(
+        "Confirmation recovery requested for transaction: %s",
+        transaction_id,
+    )
+
+    return result
