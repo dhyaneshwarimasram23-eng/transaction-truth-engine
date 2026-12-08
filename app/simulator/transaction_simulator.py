@@ -75,6 +75,36 @@ class TransactionSimulator:
             replayed=replayed,
         )
 
+    def recover_confirmation(self, transaction_id):
+        transaction = self.store.get_transaction(transaction_id)
+
+        if transaction is None:
+            return None
+
+        existing_confirmation = self.store.get_confirmation(
+            transaction_id
+        )
+
+        confirmation = self.confirmation_service.recover_confirmation(
+            transaction_id
+        )
+
+        if (
+            existing_confirmation is not None
+            and existing_confirmation.status == "PENDING"
+            and confirmation is not None
+            and confirmation.status == "SUCCESS"
+        ):
+            self.record_event(
+                transaction_id=transaction_id,
+                event_type="CONFIRMATION_RECOVERED",
+                service_name="confirmation_service",
+                status="SUCCESS",
+                message="Pending confirmation successfully recovered",
+            )
+
+        return self.generate_report(transaction)
+
     def get_report(self, transaction_id):
         transaction = self.store.get_transaction(transaction_id)
 

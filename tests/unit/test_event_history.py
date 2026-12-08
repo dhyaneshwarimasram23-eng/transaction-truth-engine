@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from app.database.store import store
+from app.database.store import TransactionStore, store
 from app.simulator.transaction_simulator import TransactionSimulator
 
 
@@ -159,6 +159,7 @@ def test_payment_response_lost_is_recovered():
     assert "PAYMENT_RECOVERED" in event_types
     assert "BOOKING_CREATED" in event_types
 
+
 def test_booking_interruption_is_detected():
 
     simulator = TransactionSimulator()
@@ -195,3 +196,55 @@ def test_booking_interruption_is_detected():
 
     assert "BOOKING_CREATED" not in event_types
     assert "CONFIRMATION_SENT" not in event_types
+
+
+def test_delayed_confirmation_is_successfully_recovered():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+    initial_report = simulator.execute(
+        customer_id="CUSTOMER_CONFIRMATION_RECOVERY",
+        amount=Decimal("1500.00"),
+        currency="INR",
+        scenario="confirmation_delayed",
+        idempotency_key="KEY_CONFIRMATION_RECOVERY",
+    )
+    transaction_id = initial_report["transaction_id"]
+    # Initial state should be pending.
+    assert initial_report["confirmation_status"] == "PENDING"
+    assert (
+        initial_report["reconciliation"]["truth_status"]
+        == "CONFIRMATION_PENDING"
+    )
+    # Recover the pending confirmation.
+    recovered_report = simulator.recover_confirmation(transaction_id)
+    assert recovered_report["confirmation_status"] == "SUCCESS"
+    assert (
+        recovered_report["reconciliation"]["truth_status"]
+        == "COMPLETED"
+    )
+    event_types = [
+        event["event_type"]
+        for event in recovered_report["event_history"]
+    ]
+    assert "CONFIRMATION_PENDING" in event_types
+    assert "CONFIRMATION_RECOVERED" in event_types
+
+
+def test_repeated_confirmation_recovery_does_not_duplicate_recovery_event():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+    initial_report = simulator.execute(
+        customer_id="CUSTOMER_REPEAT_RECOVERY",
+        amount=Decimal("900.00"),
+        currency="INR",
+        scenario="confirmation_delayed",
+        idempotency_key="KEY_REPEAT_RECOVERY",
+    )
+    transaction_id = initial_report["transaction_id"]
+    simulator.recover_confirmation(transaction_id)
+    second_report = simulator.recover_confirmation(transaction_id)
+    event_types = [
+        event["event_type"]
+        for event in second_report["event_history"]
+    ]
+    assert event_types.count("CONFIRMATION_RECOVERED") == 1

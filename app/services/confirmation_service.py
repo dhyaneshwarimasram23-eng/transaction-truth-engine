@@ -25,3 +25,22 @@ class ConfirmationService:
         self.store.save_confirmation(confirmation)
 
         return confirmation
+
+    def recover_confirmation(self, transaction_id):
+
+        confirmation = self.store.get_confirmation(transaction_id)
+
+        if confirmation is None:
+            return None
+
+        if confirmation.status != "PENDING":
+            return confirmation
+
+        recovered_confirmation = Confirmation(
+            transaction_id=transaction_id,
+            status="SUCCESS"
+        )
+
+        self.store.save_confirmation(recovered_confirmation)
+
+        return recovered_confirmation
