@@ -8,6 +8,10 @@ class BookingService:
 
     def create_booking(self, transaction, scenario):
 
+        # Simulate a crash before booking creation.
+        if scenario == "booking_interrupted":
+            raise RuntimeError("Booking service interrupted")
+
         status = (
             "FAILED"
             if scenario == "booking_failed"

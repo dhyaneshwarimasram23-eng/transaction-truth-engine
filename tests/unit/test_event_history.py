@@ -158,3 +158,40 @@ def test_payment_response_lost_is_recovered():
     assert "PAYMENT_RESPONSE_LOST" in event_types
     assert "PAYMENT_RECOVERED" in event_types
     assert "BOOKING_CREATED" in event_types
+
+def test_booking_interruption_is_detected():
+
+    simulator = TransactionSimulator()
+
+    report = simulator.execute(
+        customer_id="CUSTOMER_BOOKING_INTERRUPTED",
+        amount=Decimal("1200.00"),
+        currency="INR",
+        scenario="booking_interrupted",
+        idempotency_key="KEY_BOOKING_INTERRUPTED",
+    )
+
+    # Payment succeeded.
+    assert report["payment_status"] == "SUCCESS"
+
+    # Booking and confirmation were never created.
+    assert report["booking_status"] is None
+    assert report["confirmation_status"] is None
+
+    # Reconciliation detects the incomplete transaction.
+    assert (
+        report["reconciliation"]["truth_status"]
+        == "PAYMENT_WITHOUT_BOOKING"
+    )
+
+    # Verify interruption was recorded.
+    event_types = [
+        event["event_type"]
+        for event in report["event_history"]
+    ]
+
+    assert "BOOKING_ATTEMPTED" in event_types
+    assert "BOOKING_INTERRUPTED" in event_types
+
+    assert "BOOKING_CREATED" not in event_types
+    assert "CONFIRMATION_SENT" not in event_types

@@ -246,9 +246,7 @@ class TransactionSimulator:
         # -------------------------------------------------
         # 4. Create booking if payment succeeded
         # -------------------------------------------------
-
         if payment.status == "SUCCESS":
-
             self.record_event(
                 transaction_id=transaction.transaction_id,
                 event_type="BOOKING_ATTEMPTED",
@@ -256,64 +254,68 @@ class TransactionSimulator:
                 status="STARTED",
                 message="Booking service processing request",
             )
-
-            booking = self.booking_service.create_booking(
-                transaction,
-                scenario,
-            )
-
-            self.store.save_booking(booking)
-
-            if booking.status == "SUCCESS":
-                self.record_event(
-                    transaction_id=transaction.transaction_id,
-                    event_type="BOOKING_CREATED",
-                    service_name="booking_service",
-                    status="SUCCESS",
-                    message="Booking successfully created",
-                )
-
-            else:
-                self.record_event(
-                    transaction_id=transaction.transaction_id,
-                    event_type="BOOKING_FAILED",
-                    service_name="booking_service",
-                    status="FAILED",
-                    message="Booking service returned FAILED",
-                )
-
-            # ---------------------------------------------
-            # 5. Send confirmation if booking succeeded
-            # ---------------------------------------------
-
-            if booking.status == "SUCCESS":
-
-                confirmation = self.confirmation_service.send_confirmation(
+            try:
+                booking = self.booking_service.create_booking(
                     transaction,
                     scenario,
                 )
-
-                self.store.save_confirmation(confirmation)
-
-                if confirmation.status == "SUCCESS":
-                    event_type = "CONFIRMATION_SENT"
-                    message = "Confirmation successfully sent"
-
-                elif confirmation.status == "PENDING":
-                    event_type = "CONFIRMATION_PENDING"
-                    message = "Confirmation is pending"
-
-                else:
-                    event_type = "CONFIRMATION_FAILED"
-                    message = "Confirmation service returned FAILED"
-
+            except RuntimeError:
+                booking = None
                 self.record_event(
                     transaction_id=transaction.transaction_id,
-                    event_type=event_type,
-                    service_name="confirmation_service",
-                    status=confirmation.status,
-                    message=message,
+                    event_type="BOOKING_INTERRUPTED",
+                    service_name="booking_service",
+                    status="INTERRUPTED",
+                    message="Booking service interrupted before booking creation",
                 )
+            if booking is not None:
+                self.store.save_booking(booking)
+                if booking.status == "SUCCESS":
+                    self.record_event(
+                        transaction_id=transaction.transaction_id,
+                        event_type="BOOKING_CREATED",
+                        service_name="booking_service",
+                        status="SUCCESS",
+                        message="Booking successfully created",
+                    )
+                else:
+                    self.record_event(
+                        transaction_id=transaction.transaction_id,
+                        event_type="BOOKING_FAILED",
+                        service_name="booking_service",
+                        status="FAILED",
+                        message="Booking service returned FAILED",
+                    )
+                # ---------------------------------------------
+                # 5. Send confirmation if booking succeeded
+                # ---------------------------------------------
+                if booking.status == "SUCCESS":
+                    confirmation = self.confirmation_service.send_confirmation(
+                        transaction,
+                        scenario,
+                    )
+
+                    self.store.save_confirmation(confirmation)
+
+                    if confirmation.status == "SUCCESS":
+                        event_type = "CONFIRMATION_SENT"
+                        message = "Confirmation successfully sent"
+
+                    elif confirmation.status == "PENDING":
+                        event_type = "CONFIRMATION_PENDING"
+                        message = "Confirmation is pending"
+
+                    else:
+                        event_type = "CONFIRMATION_FAILED"
+                        message = "Confirmation service returned FAILED"
+
+                    self.record_event(
+                        transaction_id=transaction.transaction_id,
+                        event_type=event_type,
+                        service_name="confirmation_service",
+                        status=confirmation.status,
+                        message=message,
+                    )
 
         # -------------------------------------------------
         # 6. Reconcile and return report
