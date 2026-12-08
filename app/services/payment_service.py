@@ -23,4 +23,7 @@ class PaymentService:
 
         self.store.save_payment(payment)
 
+        if scenario == "payment_response_lost":
+            raise TimeoutError("Payment response was lost")
+
         return payment

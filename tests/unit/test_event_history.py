@@ -6,7 +6,7 @@ from app.simulator.transaction_simulator import TransactionSimulator
 
 def test_successful_transaction_records_event_history():
 
-    simulator = TransactionSimulator()
+    simulator = TransactionSimulator(store)
 
     report = simulator.execute(
         customer_id="CUSTOMER001",
@@ -42,7 +42,7 @@ def test_successful_transaction_records_event_history():
 
 def test_booking_failure_is_recorded_in_event_history():
 
-    simulator = TransactionSimulator()
+    simulator = TransactionSimulator(store)
 
     report = simulator.execute(
         customer_id="CUSTOMER002",
@@ -72,7 +72,7 @@ def test_booking_failure_is_recorded_in_event_history():
 
 def test_duplicate_request_is_recorded():
 
-    simulator = TransactionSimulator()
+    simulator = TransactionSimulator(store)
 
     first_report = simulator.execute(
         customer_id="CUSTOMER003",
@@ -109,7 +109,7 @@ def test_duplicate_request_is_recorded():
 
 def test_every_event_has_required_fields():
 
-    simulator = TransactionSimulator()
+    simulator = TransactionSimulator(store)
 
     report = simulator.execute(
         customer_id="CUSTOMER004",
@@ -133,3 +133,28 @@ def test_every_event_has_required_fields():
         assert required_fields.issubset(event.keys())
         assert event["event_id"]
         assert event["created_at"]
+
+
+def test_payment_response_lost_is_recovered():
+    simulator = TransactionSimulator()
+    report = simulator.execute(
+        customer_id="CUSTOMER_RESPONSE_LOST",
+        amount=Decimal("850.00"),
+        currency="INR",
+        scenario="payment_response_lost",
+        idempotency_key="KEY_RESPONSE_LOST",
+    )
+    # Payment was actually successful.
+    assert report["payment_status"] == "SUCCESS"
+    # Booking should proceed after payment recovery.
+    assert report["booking_status"] == "SUCCESS"
+    # Final reconciliation should verify completion.
+    assert report["reconciliation"]["truth_status"] == "COMPLETED"
+    # Verify that the interruption and recovery were recorded.
+    event_types = [
+        event["event_type"]
+        for event in report["event_history"]
+    ]
+    assert "PAYMENT_RESPONSE_LOST" in event_types
+    assert "PAYMENT_RECOVERED" in event_types
+    assert "BOOKING_CREATED" in event_types

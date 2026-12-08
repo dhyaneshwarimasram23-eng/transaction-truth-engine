@@ -193,21 +193,55 @@ class TransactionSimulator:
         # -------------------------------------------------
         # 3. Process payment
         # -------------------------------------------------
-
-        payment = self.payment_service.process_payment(
-            transaction,
-            scenario,
-        )
-
-        self.store.save_payment(payment)
-
-        self.record_event(
-            transaction_id=transaction.transaction_id,
-            event_type="PAYMENT_PROCESSED",
-            service_name="payment_service",
-            status=payment.status,
-            message=f"Payment service returned {payment.status}",
-        )
+        payment_response_lost = False
+        try:
+            payment = self.payment_service.process_payment(
+                transaction,
+                scenario,
+            )
+        except TimeoutError:
+            payment_response_lost = True
+            self.record_event(
+                transaction_id=transaction.transaction_id,
+                event_type="PAYMENT_RESPONSE_LOST",
+                service_name="payment_service",
+                status="TIMEOUT",
+                message="Payment response was lost or timed out",
+            )
+            # Verify whether payment was actually processed.
+            payment = self.store.get_payment(
+                transaction.transaction_id
+            )
+            if payment is None:
+                self.record_event(
+                    transaction_id=transaction.transaction_id,
+                    event_type="PAYMENT_STATUS_UNKNOWN",
+                    service_name="transaction_simulator",
+                    status="UNKNOWN",
+                    message="No payment record found after response timeout",
+                )
+                return self.generate_report(transaction)
+        if payment is not None:
+            self.store.save_payment(payment)
+            if payment_response_lost:
+                self.record_event(
+                    transaction_id=transaction.transaction_id,
+                    event_type="PAYMENT_RECOVERED",
+                    service_name="transaction_simulator",
+                    status=payment.status,
+                    message=(
+                        "Payment status recovered from the "
+                        "stored payment record"
+                    ),
+                )
+            else:
+                self.record_event(
+                    transaction_id=transaction.transaction_id,
+                    event_type="PAYMENT_PROCESSED",
+                    service_name="payment_service",
+                    status=payment.status,
+                    message=f"Payment service returned {payment.status}",
+                )
 
         # -------------------------------------------------
         # 4. Create booking if payment succeeded
