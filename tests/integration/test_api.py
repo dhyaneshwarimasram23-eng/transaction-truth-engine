@@ -173,3 +173,91 @@ def test_confirmation_recovery_api_unknown_transaction():
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Transaction not found."
+
+
+def test_booking_recovery_api():
+
+    payload = {
+        "customer_id": "CUSTOMER_API_BOOKING_RECOVERY",
+        "amount": "1800.00",
+        "currency": "INR",
+        "scenario": "booking_interrupted",
+        "idempotency_key": "KEY_API_BOOKING_RECOVERY",
+    }
+
+    create_response = client.post(
+        "/api/v1/transactions",
+        json=payload,
+    )
+
+    assert create_response.status_code == 200
+
+    initial_data = create_response.json()
+    transaction_id = initial_data["transaction_id"]
+
+    assert initial_data["payment_status"] == "SUCCESS"
+    assert initial_data["booking_status"] is None
+
+    recovery_response = client.post(
+        f"/api/v1/transactions/{transaction_id}/recover-booking"
+    )
+
+    assert recovery_response.status_code == 200
+
+    recovered_data = recovery_response.json()
+
+    assert recovered_data["booking_status"] == "SUCCESS"
+    assert recovered_data["confirmation_status"] == "SUCCESS"
+    assert recovered_data["reconciliation"]["truth_status"] == "COMPLETED"
+
+    event_types = [
+        event["event_type"]
+        for event in recovered_data["event_history"]
+    ]
+
+    assert "BOOKING_INTERRUPTED" in event_types
+    assert "BOOKING_RECOVERED" in event_types
+
+
+def test_failed_booking_recovery_api():
+
+    payload = {
+        "customer_id": "CUSTOMER_API_FAILED_BOOKING",
+        "amount": "1900.00",
+        "currency": "INR",
+        "scenario": "booking_failed",
+        "idempotency_key": "KEY_API_FAILED_BOOKING",
+    }
+
+    create_response = client.post(
+        "/api/v1/transactions",
+        json=payload,
+    )
+
+    assert create_response.status_code == 200
+
+    initial_data = create_response.json()
+    transaction_id = initial_data["transaction_id"]
+
+    assert initial_data["booking_status"] == "FAILED"
+
+    recovery_response = client.post(
+        f"/api/v1/transactions/{transaction_id}/recover-booking"
+    )
+
+    assert recovery_response.status_code == 200
+
+    recovered_data = recovery_response.json()
+
+    assert recovered_data["booking_status"] == "SUCCESS"
+    assert recovered_data["reconciliation"]["truth_status"] == "COMPLETED"
+
+
+def test_booking_recovery_api_unknown_transaction():
+
+    response = client.post(
+        "/api/v1/transactions/UNKNOWN_TRANSACTION/recover-booking"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Transaction not found."

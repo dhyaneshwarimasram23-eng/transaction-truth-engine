@@ -31,6 +31,7 @@ class Scenario(str, Enum):
     SUCCESS = "success"
     PAYMENT_FAILED = "payment_failed"
     BOOKING_FAILED = "booking_failed"
+    BOOKING_INTERRUPTED = "booking_interrupted"
     CONFIRMATION_DELAYED = "confirmation_delayed"
     CONFIRMATION_FAILED = "confirmation_failed"
 
@@ -174,6 +175,27 @@ def recover_transaction_confirmation(transaction_id: str):
 
     logger.info(
         "Confirmation recovery requested for transaction: %s",
+        transaction_id,
+    )
+
+    return result
+
+
+@app.post(
+    f"{settings.API_PREFIX}/transactions/{{transaction_id}}/recover-booking"
+)
+def recover_transaction_booking(transaction_id: str):
+
+    result = simulator.recover_booking(transaction_id)
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Transaction not found.",
+        )
+
+    logger.info(
+        "Booking recovery requested for transaction: %s",
         transaction_id,
     )
 

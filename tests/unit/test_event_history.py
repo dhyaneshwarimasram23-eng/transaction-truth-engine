@@ -248,3 +248,128 @@ def test_repeated_confirmation_recovery_does_not_duplicate_recovery_event():
         for event in second_report["event_history"]
     ]
     assert event_types.count("CONFIRMATION_RECOVERED") == 1
+
+
+def test_interrupted_booking_is_successfully_recovered():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    initial_report = simulator.execute(
+        customer_id="CUSTOMER_BOOKING_RECOVERY",
+        amount=Decimal("1200.00"),
+        currency="INR",
+        scenario="booking_interrupted",
+        idempotency_key="KEY_BOOKING_RECOVERY",
+    )
+
+    transaction_id = initial_report["transaction_id"]
+
+    assert initial_report["booking_status"] is None
+
+    recovered_report = simulator.recover_booking(transaction_id)
+
+    assert recovered_report["booking_status"] == "SUCCESS"
+    assert recovered_report["confirmation_status"] == "SUCCESS"
+    assert recovered_report["reconciliation"]["truth_status"] == "COMPLETED"
+
+    event_types = [
+        event["event_type"]
+        for event in recovered_report["event_history"]
+    ]
+
+    assert "BOOKING_INTERRUPTED" in event_types
+    assert "BOOKING_RECOVERED" in event_types
+    assert "CONFIRMATION_SENT" in event_types
+
+
+def test_failed_booking_can_be_retried_successfully():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    initial_report = simulator.execute(
+        customer_id="CUSTOMER_FAILED_BOOKING_RETRY",
+        amount=Decimal("1300.00"),
+        currency="INR",
+        scenario="booking_failed",
+        idempotency_key="KEY_FAILED_BOOKING_RETRY",
+    )
+
+    transaction_id = initial_report["transaction_id"]
+
+    assert initial_report["booking_status"] == "FAILED"
+
+    recovered_report = simulator.recover_booking(transaction_id)
+
+    assert recovered_report["booking_status"] == "SUCCESS"
+    assert recovered_report["reconciliation"]["truth_status"] == "COMPLETED"
+
+    event_types = [
+        event["event_type"]
+        for event in recovered_report["event_history"]
+    ]
+
+    assert "BOOKING_FAILED" in event_types
+    assert "BOOKING_RECOVERED" in event_types
+
+
+def test_repeated_booking_recovery_does_not_duplicate_booking():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    initial_report = simulator.execute(
+        customer_id="CUSTOMER_REPEAT_BOOKING_RECOVERY",
+        amount=Decimal("1400.00"),
+        currency="INR",
+        scenario="booking_interrupted",
+        idempotency_key="KEY_REPEAT_BOOKING_RECOVERY",
+    )
+
+    transaction_id = initial_report["transaction_id"]
+
+    simulator.recover_booking(transaction_id)
+    second_report = simulator.recover_booking(transaction_id)
+
+    assert second_report["booking_status"] == "SUCCESS"
+
+    event_types = [
+        event["event_type"]
+        for event in second_report["event_history"]
+    ]
+
+    assert event_types.count("BOOKING_RECOVERED") == 1
+    assert event_types.count("CONFIRMATION_SENT") == 1
+
+    assert len(test_store.bookings) == 1
+
+
+def test_failed_payment_does_not_create_booking_during_recovery():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    initial_report = simulator.execute(
+        customer_id="CUSTOMER_FAILED_PAYMENT_RECOVERY",
+        amount=Decimal("1600.00"),
+        currency="INR",
+        scenario="payment_failed",
+        idempotency_key="KEY_FAILED_PAYMENT_RECOVERY",
+    )
+
+    transaction_id = initial_report["transaction_id"]
+
+    assert initial_report["payment_status"] == "FAILED"
+    assert initial_report["booking_status"] is None
+
+    recovered_report = simulator.recover_booking(transaction_id)
+
+    assert recovered_report["booking_status"] is None
+    assert recovered_report["confirmation_status"] is None
+    assert recovered_report["reconciliation"]["truth_status"] == "PAYMENT_FAILED"
+
+    assert test_store.get_booking(transaction_id) is None
+
+    event_types = [
+        event["event_type"]
+        for event in recovered_report["event_history"]
+    ]
+
+    assert "BOOKING_RECOVERED" not in event_types

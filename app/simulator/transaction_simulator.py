@@ -75,6 +75,68 @@ class TransactionSimulator:
             replayed=replayed,
         )
 
+    def recover_booking(self, transaction_id):
+        transaction = self.store.get_transaction(transaction_id)
+
+        if transaction is None:
+            return None
+
+        payment = self.store.get_payment(transaction_id)
+
+        # Booking recovery is allowed only after successful payment.
+        if payment is None or payment.status != "SUCCESS":
+            return self.generate_report(transaction)
+
+        existing_booking = self.store.get_booking(transaction_id)
+
+        # Do not retry or overwrite a successful booking.
+        if (
+            existing_booking is not None
+            and existing_booking.status == "SUCCESS"
+        ):
+            return self.generate_report(transaction)
+
+        booking = self.booking_service.retry_booking(transaction)
+
+        self.record_event(
+            transaction_id=transaction_id,
+            event_type="BOOKING_RECOVERED",
+            service_name="booking_service",
+            status="SUCCESS",
+            message="Booking successfully recovered after interruption",
+        )
+
+        # Send confirmation only if one does not already exist.
+        existing_confirmation = self.store.get_confirmation(transaction_id)
+
+        if existing_confirmation is None:
+            confirmation = self.confirmation_service.send_confirmation(
+                transaction,
+                transaction.scenario,
+            )
+
+            self.store.save_confirmation(confirmation)
+
+            if confirmation.status == "SUCCESS":
+                event_type = "CONFIRMATION_SENT"
+                message = "Confirmation successfully sent after booking recovery"
+            elif confirmation.status == "PENDING":
+                event_type = "CONFIRMATION_PENDING"
+                message = "Confirmation is pending after booking recovery"
+            else:
+                event_type = "CONFIRMATION_FAILED"
+                message = "Confirmation failed after booking recovery"
+
+            self.record_event(
+                transaction_id=transaction_id,
+                event_type=event_type,
+                service_name="confirmation_service",
+                status=confirmation.status,
+                message=message,
+            )
+
+        return self.generate_report(transaction)
+
     def recover_confirmation(self, transaction_id):
         transaction = self.store.get_transaction(transaction_id)
 
@@ -330,11 +392,9 @@ class TransactionSimulator:
                     if confirmation.status == "SUCCESS":
                         event_type = "CONFIRMATION_SENT"
                         message = "Confirmation successfully sent"
-
                     elif confirmation.status == "PENDING":
                         event_type = "CONFIRMATION_PENDING"
                         message = "Confirmation is pending"
-
                     else:
                         event_type = "CONFIRMATION_FAILED"
                         message = "Confirmation service returned FAILED"
