@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from threading import Event
 
 from app.database.store import TransactionStore, store
+from app.domain import Confirmation
 from app.simulator.transaction_simulator import TransactionSimulator
 
 
@@ -373,3 +376,350 @@ def test_failed_payment_does_not_create_booking_during_recovery():
     ]
 
     assert "BOOKING_RECOVERED" not in event_types
+
+
+def test_booking_recovery_respects_retry_limit():
+    from app.simulator.transaction_simulator import (
+        TransactionSimulator,
+        MAX_RECOVERY_ATTEMPTS,
+    )
+    from app.database.store import TransactionStore
+
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    report = simulator.execute(
+        customer_id="customer_retry_1",
+        amount=100,
+        currency="INR",
+        scenario="booking_interrupted",
+        idempotency_key="retry_booking_1",
+    )
+
+    transaction_id = report["transaction_id"]
+
+    # Simulate two previous eligible attempts.
+    test_store.recovery_attempts[(transaction_id, "booking")] = 2
+
+    simulator.recover_booking(transaction_id)
+
+    assert test_store.get_recovery_attempts(
+        transaction_id,
+        "booking",
+    ) == MAX_RECOVERY_ATTEMPTS
+
+    # A successful booking cannot be recovered again.
+    simulator.recover_booking(transaction_id)
+
+    assert test_store.get_recovery_attempts(
+        transaction_id,
+        "booking",
+    ) == MAX_RECOVERY_ATTEMPTS
+
+
+def test_confirmation_recovery_respects_retry_limit():
+    from app.simulator.transaction_simulator import (
+        TransactionSimulator,
+        MAX_RECOVERY_ATTEMPTS,
+    )
+    from app.database.store import TransactionStore
+
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    report = simulator.execute(
+        customer_id="customer_retry_2",
+        amount=100,
+        currency="INR",
+        scenario="confirmation_delayed",
+        idempotency_key="retry_confirmation_1",
+    )
+
+    transaction_id = report["transaction_id"]
+
+    # Simulate two previous eligible attempts.
+    test_store.recovery_attempts[(transaction_id, "confirmation")] = 2
+
+    simulator.recover_confirmation(transaction_id)
+
+    assert test_store.get_recovery_attempts(
+        transaction_id,
+        "confirmation",
+    ) == MAX_RECOVERY_ATTEMPTS
+
+    # A successful confirmation cannot be recovered again.
+    simulator.recover_confirmation(transaction_id)
+
+    assert test_store.get_recovery_attempts(
+        transaction_id,
+        "confirmation",
+    ) == MAX_RECOVERY_ATTEMPTS
+
+
+def test_booking_recovery_recovers_failed_confirmation():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    report = simulator.execute(
+        customer_id="customer_failed_confirmation",
+        amount=100,
+        currency="INR",
+        scenario="booking_interrupted",
+        idempotency_key="failed_confirmation_recovery",
+    )
+
+    transaction_id = report["transaction_id"]
+
+    # Simulate a confirmation record left behind by a partial failure.
+    test_store.save_confirmation(
+        Confirmation(
+            transaction_id=transaction_id,
+            status="FAILED",
+        )
+    )
+
+    recovered_report = simulator.recover_booking(transaction_id)
+
+    assert test_store.get_booking(transaction_id).status == "SUCCESS"
+    assert test_store.get_confirmation(transaction_id).status == "SUCCESS"
+
+
+def test_booking_recovery_recovers_pending_confirmation():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    report = simulator.execute(
+        customer_id="customer_pending_confirmation",
+        amount=100,
+        currency="INR",
+        scenario="booking_interrupted",
+        idempotency_key="pending_confirmation_recovery",
+    )
+
+    transaction_id = report["transaction_id"]
+
+    # Simulate a confirmation record left behind by a partial failure.
+    test_store.save_confirmation(
+        Confirmation(
+            transaction_id=transaction_id,
+            status="PENDING",
+        )
+    )
+
+    recovered_report = simulator.recover_booking(transaction_id)
+
+    assert test_store.get_booking(transaction_id).status == "SUCCESS"
+    assert test_store.get_confirmation(transaction_id).status == "SUCCESS"
+
+
+def test_booking_recovery_respects_confirmation_retry_limit():
+
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    report = simulator.execute(
+        customer_id="customer_confirmation_retry_limit",
+        amount=100,
+        currency="INR",
+        scenario="booking_interrupted",
+        idempotency_key="confirmation_retry_limit",
+    )
+
+    transaction_id = report["transaction_id"]
+
+    # Simulate an existing failed confirmation.
+    test_store.save_confirmation(
+        Confirmation(
+            transaction_id=transaction_id,
+            status="FAILED",
+        )
+    )
+
+    # Exhaust the confirmation recovery limit.
+    for _ in range(3):
+        test_store.record_recovery_attempt(
+            transaction_id,
+            "confirmation",
+        )
+
+    # Booking recovery must not bypass the confirmation retry limit.
+    simulator.recover_booking(transaction_id)
+
+    assert test_store.get_booking(transaction_id).status == "SUCCESS"
+
+    assert test_store.get_confirmation(transaction_id).status == "FAILED"
+
+    assert test_store.get_recovery_attempts(
+        transaction_id,
+        "confirmation",
+    ) == 3
+
+    events = test_store.get_events(transaction_id)
+
+    assert not any(
+        event.event_type == "CONFIRMATION_RECOVERED"
+        for event in events
+    )
+
+
+def test_concurrent_booking_recovery_does_not_duplicate_recovery():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    initial_report = simulator.execute(
+        customer_id="CUSTOMER_CONCURRENT_RECOVERY",
+        amount=Decimal("1800.00"),
+        currency="INR",
+        scenario="booking_interrupted",
+        idempotency_key="KEY_CONCURRENT_RECOVERY",
+    )
+
+    transaction_id = initial_report["transaction_id"]
+
+    first_entered = Event()
+    second_started = Event()
+    second_entered = Event()
+    release_first = Event()
+
+    original_retry = simulator.booking_service.retry_booking
+    retry_calls = []
+
+    def controlled_retry(transaction):
+        retry_calls.append(transaction.transaction_id)
+
+        if len(retry_calls) == 1:
+            first_entered.set()
+            assert release_first.wait(timeout=5)
+        else:
+            second_entered.set()
+
+        return original_retry(transaction)
+
+    simulator.booking_service.retry_booking = controlled_retry
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_future = executor.submit(
+            simulator.recover_booking,
+            transaction_id,
+        )
+
+        assert first_entered.wait(timeout=5)
+
+        def second_recovery():
+            second_started.set()
+            return simulator.recover_booking(transaction_id)
+
+        second_future = executor.submit(second_recovery)
+
+        assert second_started.wait(timeout=5)
+
+        # The second request must not enter the booking service
+        # while the first request holds the transaction lock.
+        second_entered_early = second_entered.wait(timeout=0.2)
+
+        release_first.set()
+
+        first_report = first_future.result(timeout=5)
+        second_report = second_future.result(timeout=5)
+
+    assert not second_entered_early
+
+    assert first_report["booking_status"] == "SUCCESS"
+    assert second_report["booking_status"] == "SUCCESS"
+
+    assert len(retry_calls) == 1
+
+    assert test_store.get_recovery_attempts(
+        transaction_id,
+        "booking",
+    ) == 1
+
+    events = test_store.get_events(transaction_id)
+
+    assert sum(
+        event.event_type == "BOOKING_RECOVERED"
+        for event in events
+    ) == 1
+
+
+def test_concurrent_confirmation_recovery_does_not_duplicate_recovery():
+    test_store = TransactionStore()
+    simulator = TransactionSimulator(test_store)
+
+    initial_report = simulator.execute(
+        customer_id="CUSTOMER_CONCURRENT_CONFIRMATION",
+        amount=Decimal("1900.00"),
+        currency="INR",
+        scenario="confirmation_delayed",
+        idempotency_key="KEY_CONCURRENT_CONFIRMATION",
+    )
+
+    transaction_id = initial_report["transaction_id"]
+
+    first_entered = Event()
+    second_started = Event()
+    second_entered = Event()
+    release_first = Event()
+
+    original_recovery = (
+        simulator.confirmation_service.recover_confirmation
+    )
+
+    recovery_calls = []
+
+    def controlled_recovery(transaction_id):
+        recovery_calls.append(transaction_id)
+
+        if len(recovery_calls) == 1:
+            first_entered.set()
+            assert release_first.wait(timeout=5)
+        else:
+            second_entered.set()
+
+        return original_recovery(transaction_id)
+
+    simulator.confirmation_service.recover_confirmation = (
+        controlled_recovery
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_future = executor.submit(
+            simulator.recover_confirmation,
+            transaction_id,
+        )
+
+        assert first_entered.wait(timeout=5)
+
+        def second_recovery():
+            second_started.set()
+            return simulator.recover_confirmation(transaction_id)
+
+        second_future = executor.submit(second_recovery)
+
+        assert second_started.wait(timeout=5)
+
+        second_entered_early = second_entered.wait(timeout=0.2)
+
+        release_first.set()
+
+        first_report = first_future.result(timeout=5)
+        second_report = second_future.result(timeout=5)
+
+    assert not second_entered_early
+
+    assert first_report["confirmation_status"] == "SUCCESS"
+    assert second_report["confirmation_status"] == "SUCCESS"
+
+    assert len(recovery_calls) == 1
+
+    assert test_store.get_recovery_attempts(
+        transaction_id,
+        "confirmation",
+    ) == 1
+
+    events = test_store.get_events(transaction_id)
+
+    assert sum(
+        event.event_type == "CONFIRMATION_RECOVERED"
+        for event in events
+    ) == 1

@@ -7,6 +7,8 @@ from app.reconciliation.engine import ReconciliationEngine
 from app.reports.report_generator import ReportGenerator
 from app.database.store import store as default_store
 
+MAX_RECOVERY_ATTEMPTS = 3
+
 
 class TransactionSimulator:
 
@@ -75,97 +77,154 @@ class TransactionSimulator:
             replayed=replayed,
         )
 
-    def recover_booking(self, transaction_id):
-        transaction = self.store.get_transaction(transaction_id)
+    def _recover_existing_confirmation(self, transaction_id, message):
+        confirmation = self.store.get_confirmation(transaction_id)
 
-        if transaction is None:
-            return None
-
-        payment = self.store.get_payment(transaction_id)
-
-        # Booking recovery is allowed only after successful payment.
-        if payment is None or payment.status != "SUCCESS":
-            return self.generate_report(transaction)
-
-        existing_booking = self.store.get_booking(transaction_id)
-
-        # Do not retry or overwrite a successful booking.
+        # Only FAILED and PENDING confirmations are recoverable.
         if (
-            existing_booking is not None
-            and existing_booking.status == "SUCCESS"
+            confirmation is None
+            or confirmation.status not in ("PENDING", "FAILED")
         ):
-            return self.generate_report(transaction)
+            return confirmation
 
-        booking = self.booking_service.retry_booking(transaction)
-
-        self.record_event(
-            transaction_id=transaction_id,
-            event_type="BOOKING_RECOVERED",
-            service_name="booking_service",
-            status="SUCCESS",
-            message="Booking successfully recovered after interruption",
+        # Enforce the confirmation recovery retry limit.
+        attempts = self.store.get_recovery_attempts(
+            transaction_id,
+            "confirmation",
         )
+        if attempts >= MAX_RECOVERY_ATTEMPTS:
+            return confirmation
 
-        # Send confirmation only if one does not already exist.
-        existing_confirmation = self.store.get_confirmation(transaction_id)
-
-        if existing_confirmation is None:
-            confirmation = self.confirmation_service.send_confirmation(
-                transaction,
-                transaction.scenario,
+        # Count this eligible recovery attempt.
+        self.store.record_recovery_attempt(
+            transaction_id,
+            "confirmation",
+        )
+        recovered_confirmation = (
+            self.confirmation_service.recover_confirmation(
+                transaction_id
             )
-
-            self.store.save_confirmation(confirmation)
-
-            if confirmation.status == "SUCCESS":
-                event_type = "CONFIRMATION_SENT"
-                message = "Confirmation successfully sent after booking recovery"
-            elif confirmation.status == "PENDING":
-                event_type = "CONFIRMATION_PENDING"
-                message = "Confirmation is pending after booking recovery"
-            else:
-                event_type = "CONFIRMATION_FAILED"
-                message = "Confirmation failed after booking recovery"
-
-            self.record_event(
-                transaction_id=transaction_id,
-                event_type=event_type,
-                service_name="confirmation_service",
-                status=confirmation.status,
-                message=message,
-            )
-
-        return self.generate_report(transaction)
-
-    def recover_confirmation(self, transaction_id):
-        transaction = self.store.get_transaction(transaction_id)
-
-        if transaction is None:
-            return None
-
-        existing_confirmation = self.store.get_confirmation(
-            transaction_id
         )
-
-        confirmation = self.confirmation_service.recover_confirmation(
-            transaction_id
-        )
-
+        # Record a recovery event only after successful recovery.
         if (
-            existing_confirmation is not None
-            and existing_confirmation.status == "PENDING"
-            and confirmation is not None
-            and confirmation.status == "SUCCESS"
+            recovered_confirmation is not None
+            and recovered_confirmation.status == "SUCCESS"
         ):
             self.record_event(
                 transaction_id=transaction_id,
                 event_type="CONFIRMATION_RECOVERED",
                 service_name="confirmation_service",
                 status="SUCCESS",
-                message="Pending confirmation successfully recovered",
+                message=message,
             )
 
-        return self.generate_report(transaction)
+        return recovered_confirmation
+
+    def recover_booking(self, transaction_id):
+        lock = self.store.get_transaction_lock(transaction_id)
+
+        with lock:
+            transaction = self.store.get_transaction(transaction_id)
+
+            if transaction is None:
+                return None
+
+            payment = self.store.get_payment(transaction_id)
+
+            # Booking recovery requires a successful payment.
+            if payment is None or payment.status != "SUCCESS":
+                return self.generate_report(transaction)
+
+            existing_booking = self.store.get_booking(transaction_id)
+
+            # Never retry an already successful booking.
+            if (
+                existing_booking is not None
+                and existing_booking.status == "SUCCESS"
+            ):
+                return self.generate_report(transaction)
+
+            # Enforce the booking recovery retry limit.
+            attempts = self.store.get_recovery_attempts(
+                transaction_id,
+                "booking",
+            )
+
+            if attempts >= MAX_RECOVERY_ATTEMPTS:
+                return self.generate_report(transaction)
+
+            # Count only an eligible recovery attempt.
+            self.store.record_recovery_attempt(
+                transaction_id,
+                "booking",
+            )
+
+            booking = self.booking_service.retry_booking(transaction)
+
+            self.record_event(
+                transaction_id=transaction_id,
+                event_type="BOOKING_RECOVERED",
+                service_name="booking_service",
+                status="SUCCESS",
+                message="Booking successfully recovered after interruption",
+            )
+
+            # Handle confirmation after booking recovery.
+            existing_confirmation = self.store.get_confirmation(
+                transaction_id
+            )
+
+            if existing_confirmation is None:
+                confirmation = self.confirmation_service.send_confirmation(
+                    transaction,
+                    transaction.scenario,
+                )
+
+                self.store.save_confirmation(confirmation)
+
+                event_type = (
+                    "CONFIRMATION_SENT"
+                    if confirmation.status == "SUCCESS"
+                    else f"CONFIRMATION_{confirmation.status}"
+                )
+
+                self.record_event(
+                    transaction_id=transaction_id,
+                    event_type=event_type,
+                    service_name="confirmation_service",
+                    status=confirmation.status,
+                    message="Confirmation processed after booking recovery",
+                )
+
+            elif existing_confirmation.status in ("PENDING", "FAILED"):
+                self._recover_existing_confirmation(
+                    transaction_id,
+                    "Existing confirmation recovered after booking recovery",
+                )
+
+            return self.generate_report(transaction)
+
+    def recover_confirmation(self, transaction_id):
+        lock = self.store.get_transaction_lock(transaction_id)
+
+        with lock:
+            transaction = self.store.get_transaction(transaction_id)
+
+            if transaction is None:
+                return None
+
+            booking = self.store.get_booking(transaction_id)
+
+            # Confirmation recovery requires a successful booking.
+            if booking is None or booking.status != "SUCCESS":
+                return self.generate_report(transaction)
+
+            self._recover_existing_confirmation(
+                transaction_id,
+                "Confirmation successfully recovered",
+            )
+
+            return self.generate_report(transaction)
 
     def get_report(self, transaction_id):
         transaction = self.store.get_transaction(transaction_id)

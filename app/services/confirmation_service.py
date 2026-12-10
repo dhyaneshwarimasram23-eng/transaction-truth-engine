@@ -33,7 +33,12 @@ class ConfirmationService:
         if confirmation is None:
             return None
 
-        if confirmation.status != "PENDING":
+        # Never resend an already successful confirmation.
+        if confirmation.status == "SUCCESS":
+            return confirmation
+
+        # Only FAILED and PENDING confirmations are recoverable.
+        if confirmation.status not in ("PENDING", "FAILED"):
             return confirmation
 
         recovered_confirmation = Confirmation(
